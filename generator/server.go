@@ -23,12 +23,16 @@ func (g *generator) GenerateServers(file *protogen.File) (err error) {
 		if err = g.genServiceServer(service); err != nil {
 			return err
 		}
+		if err = g.genServiceServerWithOptions(service); err != nil {
+			return err
+		}
 	}
 	if *g.cfg.Only == onlyClient {
 		return nil
 	}
 
 	g.genChainServerMiddlewares()
+	g.genServerHTTPGoSupport()
 	return nil
 }
 
@@ -803,4 +807,216 @@ func (g *generator) genQueryArgCheck(f field) (err error) {
 		}
 	}
 	return nil
+}
+
+// genServerHTTPGoSupport emits the typed middleware support code used by the
+// Register...HTTPGoServerWithOptions variant. Types are intentionally
+// non-suffixed so application code can rely on stable names. If a Go package
+// contains multiple .proto files generated with this plugin, the support code
+// would be duplicated; this is left as a design discussion for the maintainer.
+func (g *generator) genServerHTTPGoSupport() {
+	if !g.typedMiddlewareEnabled() {
+		return
+	}
+	g.gf.P()
+	g.gf.P("// HTTPGoServiceInfo carries proto metadata about the current call.")
+	g.gf.P("// It replaces the previous \"proto_service\"/\"proto_method\" context values.")
+	g.gf.P("type HTTPGoServiceInfo struct {")
+	g.gf.P("	Service    string")
+	g.gf.P("	Method     string")
+	g.gf.P("	HTTPMethod string")
+	g.gf.P("	Pattern    string")
+	g.gf.P("}")
+	g.gf.P()
+	g.gf.P("// HTTPGoServiceHandler is the protobuf-typed handler invoked at the end")
+	g.gf.P("// of the service middleware chain.")
+	g.gf.P("type HTTPGoServiceHandler func(ctx ", contextPackage.Ident("Context"), ", info HTTPGoServiceInfo, req any) (resp any, err error)")
+	g.gf.P()
+	g.gf.P("// HTTPGoServiceMiddleware wraps service handlers. It sees decoded proto")
+	g.gf.P("// messages and may replace req before passing it down the chain.")
+	g.gf.P("type HTTPGoServiceMiddleware func(ctx ", contextPackage.Ident("Context"), ", info HTTPGoServiceInfo, req any, next HTTPGoServiceHandler) (resp any, err error)")
+	g.gf.P()
+	g.gf.P("// HTTPGoHTTPMiddleware wraps the underlying http.Handler. Use it for")
+	g.gf.P("// transport concerns: auth, CORS, tracing, panic recovery.")
+	g.gf.P("type HTTPGoHTTPMiddleware func(", httpPackage.Ident("Handler"), ") ", httpPackage.Ident("Handler"))
+	g.gf.P()
+	g.gf.P("// HTTPGoErrorEncoder serializes errors returned from handlers/middlewares.")
+	g.gf.P("type HTTPGoErrorEncoder func(ctx ", contextPackage.Ident("Context"), ", w ", httpPackage.Ident("ResponseWriter"), ", r *", httpPackage.Ident("Request"), ", err error)")
+	g.gf.P()
+	g.gf.P("// HTTPGoStatusCoder is implemented by errors carrying an HTTP status.")
+	g.gf.P("type HTTPGoStatusCoder interface{ StatusCode() int }")
+	g.gf.P()
+	g.gf.P("// HTTPGoStatusError pairs an HTTP status with an underlying error.")
+	g.gf.P("type HTTPGoStatusError struct {")
+	g.gf.P("	Code int")
+	g.gf.P("	Err  error")
+	g.gf.P("}")
+	g.gf.P()
+	g.gf.P("func (e HTTPGoStatusError) Error() string {")
+	g.gf.P("	if e.Err != nil {")
+	g.gf.P("		return e.Err.Error()")
+	g.gf.P("	}")
+	g.gf.P("	return ", httpPackage.Ident("StatusText"), "(e.Code)")
+	g.gf.P("}")
+	g.gf.P()
+	g.gf.P("func (e HTTPGoStatusError) Unwrap() error { return e.Err }")
+	g.gf.P()
+	g.gf.P("func (e HTTPGoStatusError) StatusCode() int { return e.Code }")
+	g.gf.P()
+	g.gf.P("// HTTPGoServerOptions configures Register...HTTPGoServerWithOptions.")
+	g.gf.P("type HTTPGoServerOptions struct {")
+	g.gf.P("	HTTPMiddlewares    []HTTPGoHTTPMiddleware")
+	g.gf.P("	ServiceMiddlewares []HTTPGoServiceMiddleware")
+	g.gf.P("	ErrorEncoder       HTTPGoErrorEncoder")
+	g.gf.P("}")
+	g.gf.P()
+	g.gf.P("func (o HTTPGoServerOptions) withDefaults() HTTPGoServerOptions {")
+	g.gf.P("	if o.ErrorEncoder == nil {")
+	g.gf.P("		o.ErrorEncoder = defaultHTTPGoErrorEncoder")
+	g.gf.P("	}")
+	g.gf.P("	return o")
+	g.gf.P("}")
+	g.gf.P()
+	g.gf.P("// defaultHTTPGoErrorEncoder serializes errors as JSON with an HTTP status")
+	g.gf.P("// taken from any HTTPGoStatusCoder in the error chain.")
+	g.gf.P("func defaultHTTPGoErrorEncoder(_ ", contextPackage.Ident("Context"), ", w ", httpPackage.Ident("ResponseWriter"), ", _ *", httpPackage.Ident("Request"), ", err error) {")
+	g.gf.P("	status := ", httpPackage.Ident("StatusInternalServerError"))
+	g.gf.P("	var sc HTTPGoStatusCoder")
+	g.gf.P("	if ", errorsPackage.Ident("As"), "(err, &sc) && sc.StatusCode() != 0 {")
+	g.gf.P("		status = sc.StatusCode()")
+	g.gf.P("	}")
+	g.gf.P("	w.Header().Set(\"Content-Type\", \"application/json\")")
+	g.gf.P("	w.WriteHeader(status)")
+	g.gf.P("	body, _ := ", jsonPackage.Ident("Marshal"), "(struct {")
+	g.gf.P("		Error string `json:\"error\"`")
+	g.gf.P("	}{Error: err.Error()})")
+	g.gf.P("	_, _ = w.Write(body)")
+	g.gf.P("}")
+	g.gf.P()
+	g.gf.P("func chainHTTPGoServiceMiddlewares(final HTTPGoServiceHandler, middlewares ...HTTPGoServiceMiddleware) HTTPGoServiceHandler {")
+	g.gf.P("	for i := len(middlewares) - 1; i >= 0; i-- {")
+	g.gf.P("		mw := middlewares[i]")
+	g.gf.P("		next := final")
+	g.gf.P("		final = func(ctx ", contextPackage.Ident("Context"), ", info HTTPGoServiceInfo, req any) (any, error) {")
+	g.gf.P("			return mw(ctx, info, req, next)")
+	g.gf.P("		}")
+	g.gf.P("	}")
+	g.gf.P("	return final")
+	g.gf.P("}")
+	g.gf.P()
+	g.gf.P("func chainHTTPGoHTTPMiddlewares(h ", httpPackage.Ident("Handler"), ", middlewares ...HTTPGoHTTPMiddleware) ", httpPackage.Ident("Handler"), " {")
+	g.gf.P("	for i := len(middlewares) - 1; i >= 0; i-- {")
+	g.gf.P("		h = middlewares[i](h)")
+	g.gf.P("	}")
+	g.gf.P("	return h")
+	g.gf.P("}")
+	g.gf.P()
+}
+
+// genServiceServerWithOptions emits Register<Service>HTTPGoServerWithOptions
+// alongside the legacy Register<Service>HTTPGoServer. Only nethttp is wired up
+// in this draft; the other backends fall back to the legacy registration.
+func (g *generator) typedMiddlewareEnabled() bool {
+	return g.cfg.TypedMiddleware != nil && *g.cfg.TypedMiddleware && *g.cfg.Library == libraryNetHTTP
+}
+
+func (g *generator) genServiceServerWithOptions(service serviceParams) error {
+	if !g.typedMiddlewareEnabled() {
+		return nil
+	}
+	g.gf.P("func Register", service.name, "HTTPGoServerWithOptions(")
+	g.gf.P("	_ ", contextPackage.Ident("Context"), ",")
+	g.gf.P("	r *", g.lib.Ident("ServeMux"), ",")
+	g.gf.P("	h ", service.name, "HTTPGoService,")
+	g.gf.P("	opts HTTPGoServerOptions,")
+	g.gf.P(") error {")
+	g.gf.P("	opts = opts.withDefaults()")
+	for _, method := range service.methods {
+		if method.isServerStreaming {
+			// SSE in the new shape is left for a follow-up to keep this draft reviewable.
+			continue
+		}
+		if err := g.genMethodDeclarationWithOptions(service.name, method); err != nil {
+			return err
+		}
+	}
+	g.gf.P("	return nil")
+	g.gf.P("}")
+	g.gf.P()
+	return nil
+}
+
+func (g *generator) genMethodDeclarationWithOptions(serviceName string, method methodParams) error {
+	g.gf.P(method.comment)
+	if err := g.genMethodHandlerWithOptions(serviceName, method); err != nil {
+		return err
+	}
+	if method.rule != nil && len(method.rule.AdditionalBindings) > 0 {
+		for _, binding := range method.rule.AdditionalBindings {
+			copiedMethod := method.Copy()
+			copiedMethod.httpMethodName, copiedMethod.uri.protoURI = getRuleMethodAndURI(binding)
+			copiedMethod.uri.parseURI(*g.cfg.Library)
+			copiedMethod.rule.AdditionalBindings = nil
+			if err := g.genMethodHandlerWithOptions(serviceName, copiedMethod); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (g *generator) genMethodHandlerWithOptions(serviceName string, method methodParams) error {
+	g.gf.P("{")
+	g.gf.P("svcInfo := HTTPGoServiceInfo{")
+	g.gf.P("	Service:    \"", serviceName, "\",")
+	g.gf.P("	Method:     \"", method.name, "\",")
+	g.gf.P("	HTTPMethod: \"", method.httpMethodName, "\",")
+	g.gf.P("	Pattern:    \"", method.uri.protoURI, "\",")
+	g.gf.P("}")
+	g.gf.P("svc := chainHTTPGoServiceMiddlewares(")
+	g.gf.P("	func(ctx ", contextPackage.Ident("Context"), ", _ HTTPGoServiceInfo, req any) (any, error) {")
+	g.gf.P("		return h.", method.name, "(ctx, req.(*", method.inputMsgName, "))")
+	g.gf.P("	},")
+	g.gf.P("	opts.ServiceMiddlewares...,")
+	g.gf.P(")")
+	g.gf.P("route := ", httpPackage.Ident("HandlerFunc"), "(func(w ", g.lib.Ident("ResponseWriter"), ", r *", g.lib.Ident("Request"), ") {")
+	g.gf.P("	ctx := r.Context()")
+	g.gf.P("	input, err := build", g.getBuildMethodInputName(serviceName, method), "(r)")
+	g.gf.P("	if err != nil {")
+	g.gf.P("		opts.ErrorEncoder(ctx, w, r, HTTPGoStatusError{Code: ", httpPackage.Ident("StatusBadRequest"), ", Err: err})")
+	g.gf.P("		return")
+	g.gf.P("	}")
+	g.gf.P("	resp, err := svc(ctx, svcInfo, input)")
+	g.gf.P("	if err != nil {")
+	g.gf.P("		opts.ErrorEncoder(ctx, w, r, err)")
+	g.gf.P("		return")
+	g.gf.P("	}")
+	g.gf.P("	w.Header().Set(\"Content-Type\", \"application/json\")")
+	if method.rule != nil && method.rule.ResponseBody != "" {
+		respField, ok := method.outputFields[method.rule.ResponseBody]
+		if !ok {
+			return fmt.Errorf("field %s not found in struct %s for method %s", method.rule.ResponseBody, method.outputMsgName.String(), method.name)
+		}
+		g.gf.P("	if typedResp, ok := resp.(*", method.outputMsgName, "); ok {")
+		g.genMarshalResponseWithOptions("typedResp." + respField.goName)
+		g.gf.P("	} else {")
+		g.genMarshalResponseWithOptions("resp")
+		g.gf.P("	}")
+	} else {
+		g.genMarshalResponseWithOptions("resp")
+	}
+	g.gf.P("})")
+	g.gf.P("r.Handle(\"", method.httpMethodName, " ", method.uri.protoURI, "\", chainHTTPGoHTTPMiddlewares(route, opts.HTTPMiddlewares...))")
+	g.gf.P("}")
+	g.gf.P()
+	return nil
+}
+
+func (g *generator) genMarshalResponseWithOptions(source string) {
+	if *g.cfg.Marshaller == marshallerProtoJSON && source == "resp" {
+		g.gf.P("	respJson, _ := ", g.marshaller.Ident("Marshal"), "(", source, ".(", protoPackage.Ident("Message"), "))")
+	} else {
+		g.gf.P("	respJson, _ := ", g.marshaller.Ident("Marshal"), "(", source, ")")
+	}
+	g.gf.P("	_, _ = w.Write(respJson)")
 }

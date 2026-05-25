@@ -95,6 +95,7 @@ type (
 		BodylessMethodsStr *string
 		Library            *string
 		Stream             *string
+		TypedMiddleware    *bool
 	}
 )
 

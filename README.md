@@ -107,6 +107,7 @@ protoc -I=. --httpgo_out=paths=source_relative:. example/proto/example.proto
 | bodylessMethods | GET;DELETE                    | List of semicolon separated http methods that should not have a body.                                            |
 | library         | gin, fiber, fasthttp, nethttp | Server library                                                                                                   |
 | stream          | none, sse                     | Wire format for server-side streaming RPCs. `sse` emits Server-Sent Events handlers; requires `only=server`.     |
+| typedMiddleware | false, true                   | Emit `Register{Service}HTTPGoServerWithOptions` with typed `HTTPGoServiceMiddleware` / `HTTPGoHTTPMiddleware` and `HTTPGoErrorEncoder`. Avoids stringly-keyed `context.WithValue`. Nethttp only (draft). |
 
 Example of parameters usage:
 

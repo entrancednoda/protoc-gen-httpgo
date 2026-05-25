@@ -20,6 +20,7 @@ func main() {
 		BodylessMethodsStr: flags.String("bodylessMethods", "", "list of semicolon separated http methods that should not have a body"),
 		Library:            flags.String("library", "fasthttp", "implementation library (nethttp|fasthttp|gin|fiber)"),
 		Stream:             flags.String("stream", "none", "server streaming mode (none|sse)"),
+		TypedMiddleware:    flags.Bool("typedMiddleware", false, "emit Register...HTTPGoServerWithOptions with typed service/HTTP middleware (nethttp only; opt-in to avoid duplicate type defs when multiple .proto files share a go package)"),
 	}
 	opts := protogen.Options{
 		ParamFunc: flags.Set,
